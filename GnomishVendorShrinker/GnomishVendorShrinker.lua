@@ -84,15 +84,16 @@ local function GetOffer(row)
 		if costs == "" or costs ~= row.costs then return end
 	end
 	if not CanPurchase(link, allowed, honor, conquest) then return end
-	local maxPurchase = GetMerchantItemMaxStack(id)
-	if not maxPurchase or maxPurchase < 1 then return end
+	local unitsPerPurchase = not extended and price > 0 and count or 1
+	local maxPurchase = math.floor((GetMerchantItemMaxStack(id) or 0) / unitsPerPurchase)
+	if maxPurchase < 1 then return end
 	local limit = math.max(1, math.floor(250 / count))
 	if available > 0 then limit = math.min(limit, available) end
 	if price > 0 then limit = math.min(limit, math.floor(GetMoney() / price)) end
 	if extended or (GnomishVendorShrinkerDB and GnomishVendorShrinkerDB.confirm and price * limit >= MERCHANT_HIGH_PRICE_COST) then
 		limit = math.min(limit, maxPurchase)
 	end
-	return id, count, maxPurchase, limit
+	return id, count, maxPurchase, limit, unitsPerPurchase
 end
 
 local function PopoutOnClick(self)
@@ -119,11 +120,11 @@ local function AcceptOffer(frame)
 	if data.exchange and not frame.button1:IsEnabled() then return end
 	pending = nil
 	local row = data.row
-	local id, count, maxPurchase, limit = GetOffer(row)
+	local id, count, maxPurchase, limit, unitsPerPurchase = GetOffer(row)
 	if not id or id ~= data.index or data.link ~= row.link or data.pack ~= count or data.price ~= row.price
 		or data.costs ~= row.costs or data.quantity > limit or data.quantity > maxPurchase
 		or data.merchant ~= UnitGUID("npc") or CursorHasItem() then return end
-	BuyMerchantItem(id, data.quantity)
+	BuyMerchantItem(id, data.quantity * unitsPerPurchase)
 end
 
 local function MakeDialog(key)
@@ -198,7 +199,7 @@ local function ConfirmOffer(row, quantity, confirm)
 end
 
 local function Purchase(row, quantity)
-	local id, count, maxPurchase, limit = GetOffer(row)
+	local id, count, maxPurchase, limit, unitsPerPurchase = GetOffer(row)
 	if not id or not quantity or quantity < 1 or quantity > limit or quantity ~= math.floor(quantity) or CursorHasItem() then return end
 	CancelOffer()
 	local confirm = GnomishVendorShrinkerDB and GnomishVendorShrinkerDB.confirm
@@ -208,7 +209,7 @@ local function Purchase(row, quantity)
 	local link, price = row.link, row.price
 	while quantity > 0 do
 		local batch = math.min(maxPurchase, quantity)
-		BuyMerchantItem(id, batch)
+		BuyMerchantItem(id, batch * unitsPerPurchase)
 		quantity = quantity - batch
 		if quantity > 0 then
 			local nextID, _, nextBatch, nextLimit = GetOffer(row)
@@ -528,11 +529,6 @@ function GVS:SetNumColumns(numColumns)
 	end
 	if self:IsShown() then self:GetScript("OnShow")(self, true) end
 end
-
-
--- Reanchor the buyback button, it acts weird when switching tabs otherwise...
-MerchantBuyBackItem:ClearAllPoints()
-MerchantBuyBackItem:SetPoint("BOTTOMLEFT", 176, 33)
 
 
 local function Show()
