@@ -1,6 +1,6 @@
 
 local NUMROWS, ICONSIZE, GAP, SCROLLSTEP = 14, 17, 4, 5
-local HONOR_POINTS, ARENA_POINTS = "|cffffffff|Hitem:43308:0:0:0:0:0:0:0:0|h[Honor Points]|h|r", "|cffffffff|Hitem:43307:0:0:0:0:0:0:0:0|h[Arena Points]|h|r"
+local knowns = GVS_SCANNER
 GVS_SCANNER = nil
 
 
@@ -23,71 +23,220 @@ end
 
 local function OnClick(self, button)
 	if CursorHasItem() then return OnDrop(self) end
-	if IsAltKeyDown() and not self.altcurrency then self:BuyItem(true)
+	if IsAltKeyDown() and not self.extendedCost then self:BuyItem(true)
 	elseif IsModifiedClick() then HandleModifiedItemClick(GetMerchantItemLink(self:GetID()))
-	elseif self.altcurrency then
-		local id = self:GetID()
-		local link = GetMerchantItemLink(id)
-		self.link, self.texture = GetMerchantItemLink(id), self.icon:GetTexture()
-		MerchantFrame_ConfirmExtendedItemCost(self)
 	else self:BuyItem() end
 end
 
-
-local function PopoutOnClick(self, button)
-	local id = self:GetParent():GetID()
-	local link = GetMerchantItemLink(id)
-	if not link then return end
-
-	local _, _, _, vendorStackSize, numAvailable = GetMerchantItemInfo(id)
-	local maxPurchase = GetMerchantItemMaxStack(id)
-	local _, _, _, _, _, _, _, itemStackSize = GetItemInfo(link)
-
-	local size = numAvailable > 0 and numAvailable or itemStackSize
-	-- OpenStackSplitFrame(size, self, "LEFT", "RIGHT")
-	OpenStackSplitFrame(250, self, "LEFT", "RIGHT")
+local function GetLink(index)
+	local link = GetMerchantItemLink(index)
+	if link then return link end
+	local id = GetMerchantItemID(index)
+	if id then return C_Item.GetItemLinkCache(id) end
 end
 
+local function GetCosts(index)
+	local honor, conquest = 0, 0
+	local costs = {}
+	local complete = true
+	for i=1,GetMerchantItemCostInfo(index) or 0 do
+		local texture, amount, link, name = GetMerchantItemCostItem(index, i)
+		if not texture or not amount or amount < 1 or not (link or name) then complete = false end
+		local currency = link and tonumber(link:match("currency:(%d+)"))
+		if currency == HONOR_CURRENCY or (name and name == GetCurrencyInfo(HONOR_CURRENCY)) then
+			honor = honor + (amount or 0)
+		elseif currency == CONQUEST_CURRENCY or (name and name == GetCurrencyInfo(CONQUEST_CURRENCY)) then
+			conquest = conquest + (amount or 0)
+		end
+		costs[i] = tostring(link or name or texture)..":"..tostring(amount)
+	end
+	return honor, conquest, complete and table.concat(costs, "|") or ""
+end
+
+local function CanPurchase(link, allowed, honor, conquest)
+	if allowed ~= false then return true end
+	if not link then return false end
+	local requirementType, requiredRating = C_Item.GetRequiredPVPRating(link, honor, conquest)
+	if requirementType == nil then return false end
+	if requirementType == Enum.ItemRequirementType.Removed then return true end
+	if type(requiredRating) ~= "number" then return false end
+	if requirementType == Enum.ItemRequirementType.Battleground then
+		return (C_PvP.GetRatedBattlegroundRating() or 0) >= requiredRating
+	elseif requirementType == Enum.ItemRequirementType.Arena then
+		return math.max(C_PvP.GetArenaRating(1) or 0, C_PvP.GetArenaRating(2) or 0) >= requiredRating
+	end
+	return false
+end
+
+local function GetOffer(row)
+	if not row:IsVisible() or MerchantFrame.selectedTab ~= 1 then return end
+	local id = row:GetID()
+	if id < 1 or id > GetMerchantNumItems() then return end
+	local link = GetLink(id)
+	if not link or link ~= row.link then return end
+	local _, _, price, count, available, _, extended = GetMerchantItemInfo(id)
+	if not price or price ~= (row.price or 0) or not count or count < 1 or count ~= row.count then return end
+	if not available or available == 0 or (not not extended) ~= (not not row.extendedCost) then return end
+	local _, allowed = GetMerchantItemInfoEx(id)
+	local honor, conquest, costs = 0, 0
+	if extended then
+		honor, conquest, costs = GetCosts(id)
+		if costs == "" or costs ~= row.costs then return end
+	end
+	if not CanPurchase(link, allowed, honor, conquest) then return end
+	local maxPurchase = GetMerchantItemMaxStack(id)
+	if not maxPurchase or maxPurchase < 1 then return end
+	local limit = math.max(1, math.floor(250 / count))
+	if available > 0 then limit = math.min(limit, available) end
+	if price > 0 then limit = math.min(limit, math.floor(GetMoney() / price)) end
+	if extended or (GnomishVendorShrinkerDB and GnomishVendorShrinkerDB.confirm and price * limit >= MERCHANT_HIGH_PRICE_COST) then
+		limit = math.min(limit, maxPurchase)
+	end
+	return id, count, maxPurchase, limit
+end
+
+local function PopoutOnClick(self)
+	local row = self:GetParent()
+	local id, count, _, limit = GetOffer(row)
+	if not id or limit < 1 then return end
+	self.offerID, self.offerLink, self.offerPrice, self.offerCount, self.offerCosts = id, row.link, row.price, count, row.costs
+	OpenStackSplitFrame(limit, self, "LEFT", "RIGHT")
+end
+
+local pending
+
+local function CancelOffer(row)
+	if pending and (not row or row == pending.row) then
+		local data = pending
+		pending = nil
+		StaticPopup_Hide(data.dialog, data)
+	end
+end
+
+local function AcceptOffer(frame)
+	local data = frame.data
+	if not data or data ~= pending or frame.which ~= data.dialog or not frame:IsShown() then return end
+	if data.exchange and not frame.button1:IsEnabled() then return end
+	pending = nil
+	local row = data.row
+	local id, count, maxPurchase, limit = GetOffer(row)
+	if not id or id ~= data.index or data.link ~= row.link or data.pack ~= count or data.price ~= row.price
+		or data.costs ~= row.costs or data.quantity > limit or data.quantity > maxPurchase
+		or data.merchant ~= UnitGUID("npc") or CursorHasItem() then return end
+	BuyMerchantItem(id, data.quantity)
+end
+
+local function MakeDialog(key)
+	local original = StaticPopupDialogs[key]
+	local dialog = {}
+	for k, v in pairs(original) do dialog[k] = v end
+	dialog.OnAccept = AcceptOffer
+	dialog.OnHide = function(frame, ...)
+		if pending == frame.data then pending = nil end
+		if original.OnHide then original.OnHide(frame, ...) end
+	end
+	if dialog.hasMoneyFrame then
+		dialog.OnShow = function(frame)
+			MoneyFrame_Update(frame.moneyFrame, frame.data.total)
+		end
+	elseif dialog.hasEditBox then
+		dialog.EditBoxOnEnterPressed = function(box)
+			local frame = box:GetParent()
+			if frame.button1:IsEnabled() then
+				AcceptOffer(frame)
+				frame:Hide()
+			end
+		end
+	end
+	local name = "GVS_"..key
+	StaticPopupDialogs[name] = dialog
+	return name
+end
+
+local highCost = MakeDialog("CONFIRM_HIGH_COST_ITEM")
+local tokenCost = MakeDialog("CONFIRM_PURCHASE_TOKEN_ITEM")
+local exchange = MakeDialog("CONFIRM_EXCHANGE_LEGENDARY_ITEM")
+
+local function ConfirmOffer(row, quantity, confirm)
+	local index = row:GetID()
+	local data = {row = row, index = index, link = row.link, price = row.price, pack = row.count, costs = row.costs,
+		quantity = quantity, count = row.count * quantity, merchant = UnitGUID("npc"), total = (row.price or 0) * quantity}
+	local text = data.count > 1 and string.format(ITEM_QUANTITY_TEMPLATE, data.count, row.link) or row.link
+	data.dialog = highCost
+	if row.extendedCost then
+		data.exchange = tonumber(row.link:match("item:(%d+)")) == 104020
+		local needsPrompt = confirm or data.exchange
+		local parts = {}
+		for i=1,GetMerchantItemCostInfo(index) or 0 do
+			local texture, amount, link, name = GetMerchantItemCostItem(index, i)
+			if not amount or amount < 1 then return end
+			if link and link:find("item:", 1, true) then
+				local quality = select(3, GetItemInfo(link))
+				if not quality or quality < 0 then return end
+				if quality > ITEM_QUALITY_UNCOMMON then needsPrompt = true end
+				parts[i] = string.format(ITEM_QUANTITY_TEMPLATE, amount * quantity, link)
+			elseif name or (link and link:find("currency:", 1, true)) then
+				needsPrompt = true
+				local icon = texture and ("|T"..texture..":0:0:0:-1|t ") or ""
+				parts[i] = icon..string.format(CURRENCY_QUANTITY_TEMPLATE, amount * quantity, name or link)
+			else
+				return
+			end
+		end
+		if #parts == 0 then return end
+		if not needsPrompt then return BuyMerchantItem(index, quantity) end
+		if data.total > 0 then parts[#parts+1] = GetMoneyString(data.total) end
+		text = table.concat(parts, LIST_DELIMITER)
+		local name, _, quality = GetItemInfo(row.link)
+		if not name or not quality or quality < 0 then return end
+		local r, g, b = GetItemQualityColor(quality)
+		data.texture, data.name, data.color = row.texture, name, {r, g, b, 1}
+		data.dialog = data.exchange and exchange or tokenCost
+	end
+	pending = data
+	if not StaticPopup_Show(data.dialog, text, "", data) then pending = nil end
+end
 
 local function Purchase(row, quantity)
-	local id = row:GetID()
-	local _, _, _, vendorStackSize, numAvailable = GetMerchantItemInfo(id)
-	local maxPurchase = GetMerchantItemMaxStack(id)
-	quantity = quantity/vendorStackSize
-
-	if numAvailable > 0 and numAvailable < quantity then quantity = numAvailable end
-	if GnomishVendorShrinkerDB and GnomishVendorShrinkerDB.confirm then
-		local batch = math.min(quantity, maxPurchase)
-		if row.extendedCost then return MerchantFrame_ConfirmExtendedItemCost(row, batch) end
-		if (row.price or 0) * quantity >= MERCHANT_HIGH_PRICE_COST then return MerchantFrame_ConfirmHighCostItem(row, batch) end
+	local id, count, maxPurchase, limit = GetOffer(row)
+	if not id or not quantity or quantity < 1 or quantity > limit or quantity ~= math.floor(quantity) or CursorHasItem() then return end
+	CancelOffer()
+	local confirm = GnomishVendorShrinkerDB and GnomishVendorShrinkerDB.confirm
+	if row.extendedCost or (confirm and (row.price or 0) * quantity >= MERCHANT_HIGH_PRICE_COST) then
+		return ConfirmOffer(row, quantity, confirm)
 	end
-	local purchased = 0
-	while purchased < quantity do
-		local buyamount = math.min(maxPurchase, quantity - purchased)
-		purchased = purchased + buyamount
-		BuyMerchantItem(id, buyamount)
+	local link, price = row.link, row.price
+	while quantity > 0 do
+		local batch = math.min(maxPurchase, quantity)
+		BuyMerchantItem(id, batch)
+		quantity = quantity - batch
+		if quantity > 0 then
+			local nextID, _, nextBatch, nextLimit = GetOffer(row)
+			if id ~= nextID or row.link ~= link or row.price ~= price or row.count ~= count or row.extendedCost or quantity > nextLimit then return end
+			maxPurchase = nextBatch
+		end
 	end
 end
-
 
 local function BuyItem(self, fullstack)
-	local id = self:GetID()
-	local link = GetMerchantItemLink(id)
-	if not link then return end
-
-	local _, _, _, _, _, _, _, stack = GetItemInfo(link)
-	Purchase(self, fullstack and stack or 1)
+	if not fullstack then return Purchase(self, 1) end
+	local id, count, _, limit = GetOffer(self)
+	if not id or limit < 1 then return end
+	local stack = select(8, GetItemInfo(self.link))
+	if stack then Purchase(self, math.min(limit, math.max(1, math.floor(stack / count)))) end
 end
 
-
 local function PopoutSplitStack(self, qty)
-	Purchase(self:GetParent(), qty)
+	local row = self:GetParent()
+	if self.offerID ~= row:GetID() or self.offerLink ~= row.link or self.offerPrice ~= row.price or self.offerCount ~= row.count or self.offerCosts ~= row.costs then return end
+	self.offerID = nil
+	Purchase(row, qty)
 end
 
 
 local function OnEnter(self)
 	GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-	if self.link then GameTooltip:SetHyperlink(self.link) else GameTooltip:SetMerchantCostItem(self.index, self.itemIndex) end
+	GameTooltip:SetMerchantCostItem(self.index, self.itemIndex)
 end
 
 
@@ -109,17 +258,11 @@ local function GSC(cash)
 end
 
 
-local function SetValue(self, text, icon, link)
+local function SetValue(self, text, icon)
 	self.text:SetText(text)
 	self.icon:SetTexture(icon)
-	self.link, self.index, self.itemIndex = link
-	if link == HONOR_POINTS then
-		self.icon:SetPoint("RIGHT", -2, 0)
-		self.text:SetPoint("RIGHT", self.icon, "LEFT", -GAP/2 + 2, 0)
-	else
-		self.icon:SetPoint("RIGHT")
-		self.text:SetPoint("RIGHT", self.icon, "LEFT", -GAP/2, 0)
-	end
+	self.icon:SetPoint("RIGHT")
+	self.text:SetPoint("RIGHT", self.icon, "LEFT", -GAP/2, 0)
 	self:Show()
 end
 
@@ -149,26 +292,18 @@ end
 
 
 local function AddAltCurrency(frame, i)
-	local lastframe = frame.ItemPrice
-	local honorPoints, arenaPoints, itemCount = GetMerchantItemCostInfo(i)
+	local width = 0
+	local itemCount = GetMerchantItemCostInfo(i) or 0
 	for j=itemCount,1,-1 do
-		local f = frame:GetAltCurrencyFrame()
 		local texture, price = GetMerchantItemCostItem(i, j)
-		f:SetValue(price, texture)
-		f.index, f.itemIndex, f.link = i, j
-		lastframe = f.text
+		if price then
+			local f = frame:GetAltCurrencyFrame()
+			f:SetValue(price, texture or "Interface\\Icons\\INV_Misc_QuestionMark")
+			f.index, f.itemIndex = i, j
+			width = width + ICONSIZE + GAP/2 + f.text:GetStringWidth()
+		end
 	end
-	if arenaPoints > 0 then
-		local f = frame:GetAltCurrencyFrame()
-		f:SetValue(arenaPoints, "Interface\\PVPFrame\\PVPCurrency-Conquest1-".. UnitFactionGroup("player"), ARENA_POINTS)
-		lastframe = f.text
-	end
-	if honorPoints > 0 then
-		local f = frame:GetAltCurrencyFrame()
-		f:SetValue(honorPoints, "Interface\\PVPFrame\\PVPCurrency-Honor1-".. UnitFactionGroup("player"), HONOR_POINTS)
-		lastframe = f.text
-	end
-	frame.ItemName:SetPoint("RIGHT", lastframe, "LEFT", -GAP, 0)
+	return width
 end
 
 
@@ -189,11 +324,7 @@ local function CreateRow(i)
 	row:RegisterForClicks("AnyUp")
 	row:SetScript('OnClick', OnClick)
 	row:SetScript('OnReceiveDrag', OnDrop)
-	row:SetScript('OnDragStart', function(self, button)
-		MerchantFrame.extendedCost = nil
-		PickupMerchantItem(self:GetID())
-		if self.extendedCost then MerchantFrame.extendedCost = self end
-	end)
+	row:SetScript('OnDragStart', OnDrop)
 
 	local backdrop = row:CreateTexture(nil, "BACKGROUND")
 	backdrop:SetAllPoints()
@@ -211,6 +342,9 @@ local function CreateRow(i)
 	local ItemName = row:CreateFontString(nil, nil, "GameFontNormalSmall")
 	ItemName:SetPoint('LEFT', icon, "RIGHT", GAP, 0)
 	ItemName:SetJustifyH('LEFT')
+	ItemName:SetMaxLines(2)
+	ItemName:SetHeight(ROWHEIGHT - 1)
+	ItemName:SetWordWrap(true)
 	row.ItemName = ItemName
 
 	local popout = CreateFrame("Button", nil, row)
@@ -222,6 +356,13 @@ local function CreateRow(i)
 	popout:GetHighlightTexture():SetTexCoord(0.15625, 1, 0.84375, 1, 0.15625, 0.5, 0.84375, 0.5)
 	popout:SetScript("OnClick", PopoutOnClick)
 	popout.SplitStack = PopoutSplitStack
+	popout:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+		local label = GetLocale() == "ruRU" and "Количество покупок" or "Number of purchases"
+		GameTooltip:SetText(label .. " (×" .. (row.count or 1) .. ")")
+		GameTooltip:Show()
+	end)
+	popout:SetScript("OnLeave", OnLeave)
 	row.popout = popout
 
 	local ItemPrice = row:CreateFontString(nil, nil, "NumberFontNormalSmall")
@@ -235,7 +376,7 @@ local function CreateRow(i)
 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
 		GameTooltip.merchantSlotIndex = self:GetID()
 		GameTooltip:SetMerchantItem(self:GetID())
-		GameTooltip_ShowCompareItem()
+		GameTooltip_ShowCompareItem(GameTooltip)
 		MerchantFrame.itemHover = self:GetID()
 		if IsModifiedClick("DRESSUP") then ShowInspectCursor() else ResetCursor() end
 	end)
@@ -262,13 +403,20 @@ local grads = setmetatable({
 }, {__index = function(t,i) t[i] = default_grad return default_grad end})
 local RECIPE = LE_ITEM_CLASS_RECIPE or 9
 local quality_colors = setmetatable({}, {__index = function() return "|cffffffff" end})
-for i=1,7 do quality_colors[i] = select(4, GetItemQualityColor(i)) end
+for i=0,7 do
+	local color = select(4, GetItemQualityColor(i))
+	if color then quality_colors[i] = color:sub(1, 2) == "|c" and color or "|c"..color end
+end
+local visibleRows = NUMROWS
 local offset = 0
 local function Refresh()
 	local n = GetMerchantNumItems()
 	for i,row in pairs(rows) do
 		local j = i + offset
-		if j > n then
+		if j > n or i > visibleRows then
+			CancelOffer(row)
+			if StackSplitFrame.owner == row.popout and StackSplitFrame:IsShown() then StackSplitFrame:Hide() end
+			row.popout.offerID = nil
 			row:Hide()
 		else
 			row.backdrop:Hide()
@@ -276,54 +424,42 @@ local function Refresh()
 			local color = quality_colors.default
 			local name, itemTexture, itemPrice, itemStackCount, numAvailable, isUsable, extendedCost = GetMerchantItemInfo(j)
 			local canUseItem, canPurchase, isAlreadyKnown = GetMerchantItemInfoEx(j)
-			local link = GetMerchantItemLink(j)
-			if not link then
-				local itemID = GetMerchantItemID(j)
-				if itemID then link = C_Item.GetItemLinkCache(itemID) end
+			itemPrice, itemStackCount, numAvailable = itemPrice or 0, itemStackCount or 1, numAvailable or -1
+			local link = GetLink(j)
+			local honor, conquest, costs = 0, 0
+			if extendedCost then honor, conquest, costs = GetCosts(j) end
+			canPurchase = (not extendedCost or costs ~= "") and CanPurchase(link, canPurchase, honor, conquest)
+			if not canPurchase or numAvailable == 0 or row.available ~= numAvailable or row:GetID() ~= j or row.link ~= link
+				or (row.price or 0) ~= itemPrice or row.count ~= itemStackCount or row.extendedCost ~= extendedCost or row.costs ~= costs then
+				CancelOffer(row)
+				if StackSplitFrame.owner == row.popout and StackSplitFrame:IsShown() then StackSplitFrame:Hide() end
+				row.popout.offerID = nil
 			end
 			if link then
-				local name, link2, quality, iLevel, reqLevel, class, subclass, maxStack, equipSlot, texture, vendorPrice = GetItemInfo(link)
+				local itemName, _, quality = GetItemInfo(link)
+				name = name or itemName
 				color = quality_colors[quality]
 
-				if select(6, GetItemInfoInstant(link)) == RECIPE and not isAlreadyKnown then
+				local recipe = select(6, GetItemInfoInstant(link)) == RECIPE
+				if recipe and isAlreadyKnown == nil and itemName and knowns then isAlreadyKnown = knowns[link] end
+				if recipe and not isAlreadyKnown then
 					row.backdrop:SetGradientAlpha("HORIZONTAL", unpack(grads[quality or 1]))
 					row.backdrop:Show()
 				end
-				
-				local honorPoints, arenaPoints = GetMerchantItemCostInfo(j)
-				local requirementType, requiredRating = C_Item.GetRequiredPVPRating(link, honorPoints, arenaPoints)
-
-				if requirementType == Enum.ItemRequirementType.Removed then
-					canPurchase = true
-				elseif requirementType == Enum.ItemRequirementType.Battleground then
-					if C_PvP.GetRatedBattlegroundRating() >= requiredRating then
-						canPurchase = true
-					end
-				elseif requirementType == Enum.ItemRequirementType.Arena then
-					local rating = math.max(GetArenaRating(1), GetArenaRating(2))
-					if rating >= requiredRating then
-						canPurchase = true
-					end
-				end
 			end
 
-			isUsable = canUseItem and canPurchase
+			if canUseItem == nil then canUseItem = isUsable end
+			isUsable = canUseItem and canPurchase and numAvailable ~= 0
 			if not isUsable then
 				row.backdrop:SetGradientAlpha("HORIZONTAL", unpack(grads.red))
 				row.backdrop:Show()
 			end
 
 			row.icon:SetTexture(itemTexture)
-			row.ItemName:SetText((numAvailable > -1 and ("["..numAvailable.."] ") or "").. color.. (name or "<Loading item data>").. (itemStackCount > 1 and ("|r x"..itemStackCount) or ""))
 
 			for i,v in pairs(row.altframes) do v:Hide() end
-			row.altcurrency = extendedCost
-			row.link, row.texture = link, itemTexture
-			if extendedCost then
-				row:AddAltCurrency(j)
-				row.extendedCost = true
-			end
-			row.count = itemStackCount
+			row.link, row.texture, row.extendedCost, row.costs = link, itemTexture, extendedCost, costs
+			row.count, row.available = itemStackCount, numAvailable
 			if itemPrice > 0 then
 				row.ItemPrice:SetText(GSC(itemPrice))
 				row.price = itemPrice
@@ -331,10 +467,13 @@ local function Refresh()
 				row.ItemPrice:SetText()
 				row.price = nil
 			end
-			if not extendedCost then
-				row.ItemName:SetPoint("RIGHT", row.ItemPrice, "LEFT", -GAP, 0)
-				row.extendedCost = nil
+			local priceWidth = itemPrice > 0 and row.ItemPrice:GetStringWidth() or 1
+			if extendedCost then priceWidth = priceWidth + row:AddAltCurrency(j) end
+			local left, right = row.ItemName:GetLeft(), row.popout:GetLeft()
+			if left and right then
+				row.ItemName:SetWidth(math.max(1, floor(right - left - priceWidth) - GAP - 4))
 			end
+			row.ItemName:SetText((numAvailable > -1 and ("["..numAvailable.."] ") or "").. color.. (name or RETRIEVING_ITEM_INFO).. "|r".. (itemStackCount > 1 and (" x"..itemStackCount) or ""))
 
 			if isUsable then row.icon:SetVertexColor(1, 1, 1) else row.icon:SetVertexColor(.9, 0, 0) end
 			row:SetID(j)
@@ -353,21 +492,35 @@ scrollbar:SetScript("OnValueChanged", function(self, value, ...)
 end)
 
 
-local offset = 0
+local searchText, filterIndex
 GVS:EnableMouseWheel(true)
 GVS:SetScript("OnMouseWheel", function(self, value) scrollbar:SetValue(scrollbar:GetValue() - value * SCROLLSTEP) end)
 GVS:SetScript("OnShow", function(self, noreset)
-	local max = math.max(0, GetMerchantNumItems() - #rows)
+	local text, filter = C_MerchantFrame.GetTextFilter(), GetMerchantFilter()
+	local keep = noreset and searchText == text and filterIndex == filter
+	searchText, filterIndex = text, filter
+	local max = math.max(0, GetMerchantNumItems() - visibleRows)
 	scrollbar:SetMinMaxValues(0, max)
-	scrollbar:SetValue(noreset and math.min(scrollbar:GetValue(), max) or 0)
+	offset = keep and math.min(offset, max) or 0
+	scrollbar:SetValue(offset)
 	Refresh()
 end)
-GVS:SetScript("OnHide", function() if StackSplitFrame:IsVisible() then StackSplitFrame:Hide() end end)
+GVS:SetScript("OnHide", function()
+	CancelOffer()
+	for _, row in ipairs(rows) do
+		row.popout.offerID = nil
+		if StackSplitFrame.owner == row.popout and StackSplitFrame:IsShown() then StackSplitFrame:Hide() end
+	end
+end)
 
 
 function GVS:SetNumColumns(numColumns)
+	if type(numColumns) ~= "number" or numColumns < 1 or numColumns ~= math.floor(numColumns) then return end
 	local width = (self:GetWidth() - 19 + GAP) / numColumns
-	for i=1,NUMROWS*numColumns do
+	if width <= ICONSIZE + GAP then return end
+	visibleRows = NUMROWS * numColumns
+	for i=visibleRows+1,#rows do rows[i]:Hide() end
+	for i=1,visibleRows do
 		local row = rows[i] or CreateRow(i)
 		row:ClearAllPoints()
 		row:SetPoint("TOPLEFT", math.floor((i-1)/NUMROWS)*width, -((i-1)%NUMROWS)*ROWHEIGHT)

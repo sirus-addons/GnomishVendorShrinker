@@ -13,8 +13,8 @@ local knowns = setmetatable({}, {__index = function(t, i)
 	tip:ClearLines()
 	if not tip:IsOwned(WorldFrame) then tip:SetOwner(WorldFrame, "ANCHOR_NONE") end
 	tip:SetHyperlink(i)
-	for i=1,tip:NumLines() do
-		if lcache[i]:GetText() == ITEM_SPELL_KNOWN then
+	for line=1,math.min(tip:NumLines(), #lcache) do
+		if lcache[line]:GetText() == ITEM_SPELL_KNOWN then
 			t[i] = true
 			return true
 		end
